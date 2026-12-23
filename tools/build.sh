@@ -69,6 +69,7 @@ SRCS="
   ${FW}/hook.c
   ${FW}/img.c
   ${FW}/fast_lcd.c
+  ${FW}/logo_wide.c
   ${FW}/ui/ui_anim.c
   ${FW}/ui/ui_model.c
   ${FW}/ui/ui_gfx.c

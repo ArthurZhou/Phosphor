@@ -135,7 +135,7 @@ HOLD 允许切焦点、查看详情和为下一次采集设置触发模式及边
 | Sound/Light | Brightness 每步5%，Volume 每步1/10，实时预览。亮度下限取实机可读最低值，取消恢复两项中正在编辑的一项 |
 | Boot Start | OFF / OSCILLOSCOPE / SIGNAL GEN，提交后下次启动生效 |
 | Auto Off | OFF / 15min / 30min / 1hour。按系统空闲事件倒计时，按键取消预警并重计，低电关机独立处理 |
-| About | 展示真实构建版本与机型，OK 或右拨进关于页。中央272×174px卡片列 MCU、LCD、USB 与固件修订，未知项留空 |
+| About | 展示真实构建版本与机型，OK 或右拨进关于页。关于页顶部展示 168×54 大号 Phosphor logo（P 标志 + 字标 + 绿点），下方卡片列 MCU、LCD、USB 与固件修订，未知项留空 |
 | Reset | 仅预览影响范围，OK 或右拨进入确认，禁止选择时直接执行 |
 
 不提供语言与主题入口。提交经模型施加并回读，失败回到实际值并提示 `APPLY FAILED`。需要持久化的设置在编辑退出/确认时自动保存（调用原厂快照保存），禁止滑条每一步写 Flash。位置、焦点、弹窗和待提交草稿不跨开机保存。
@@ -222,5 +222,6 @@ HOLD 允许切焦点、查看详情和为下一次采集设置触发模式及边
 - 详情与测量：`INFO`（机身长按 RUN，键码 11）打开底部 304×88 详情面板，保留上部波形可见；显示状态/模式/边沿/档位/时基/耦合/触发/X/Y 以及原厂 12 项自动测量（Freq、Peri、Duty±、Wid±、Vmax、Vmin、Vp-p、Amp、Vrms、Avg）。测量值读取原厂 `CFG+0x24..0x53` 浮点结果，启动/重置时置 `CFG+0x54=1` 保证原厂测量状态机运行；`Amp` 由 `Vp-p/2` 得出，Vp-p 不再显示 `--`。
 - 波形遮挡：触发电平、水平位置与左侧零位标记改为在波形之前绘制，波形与余辉始终压在标记之上；详情面板只覆盖绘图区下部。
 - 上位机档位回弹：固件 `0x0D` 在 USB 命令解析时立即预写 `CFG` 字段并强制主循环重新施加前端增益；发送中的 `0x08` 设置回读改为挂起，在当前波形帧结束后补发。Rust/Python 上位机均忽略直设/按键之前发出的陈旧设置回读，直设后不再用旧回读覆盖乐观值，Python 回读串行化避免同长度应答错配。
-- 构建：补丁改用 `-Oz` + 硬浮点（`-mfloat-abi=hard -mfpu=fpv4-sp-d16`）并内置 `__aeabi_memcpy`，R1 补丁 34328B，Flash 余量 7912B，`.bss` 余量 420B；静态自检 16 项通过（`verify_patch.py` 支持 `ldr` 字面量 + `blx` 识别）。
-- 验证：`tools/test/run.sh`、ASan/UBSan 宿主机测试与 `cargo build --release`（host-rs）通过；详情面板渲染与浮点格式断言已加入 UI 宿主机测试。
+- 构建：补丁改用 `-Oz` + 硬浮点（`-mfloat-abi=hard -mfpu=fpv4-sp-d16`）并内置 `__aeabi_memcpy`，R1 补丁 36656B，Flash 余量 5584B，`.bss` 余量 420B；静态自检 16 项通过（`verify_patch.py` 支持 `ldr` 字面量 + `blx` 识别）。
+- 关于页：打开后的 About 页顶部加入 168×54 大号 Phosphor logo（`logo_wide` 双位平面，P 标志与字标用主文色、绿点用品牌绿），下方保留版本、MCU/LCD/USB 与 Boot 信息。
+- 验证：`tools/test/run.sh`、ASan/UBSan 宿主机测试与 `cargo build --release`（host-rs）通过；详情面板渲染、浮点格式与 About 大号 logo 渲染断言已加入 UI 宿主机测试。

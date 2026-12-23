@@ -473,8 +473,12 @@ static void test_settings(void){
     CHECK(ui_cfg_host[CFG_AUTO_OFF]==1 && saves==5,"auto off back saves");
     host_key(KEY_DOWN); host_key(KEY_OK);
     CHECK(UI_PAGE_VAR==PAGE_ABOUT,"about opens");
+    host_tick(300);
     shot("about");
+    CHECK(count_color(76,42,243,95,C_TEXT) > 300, "about page draws large logo wordmark");
+    CHECK(count_color(76,42,243,95,C_GREEN) > 10, "about page draws logo green dot");
     host_key(KEY_OK); CHECK(UI_PAGE_VAR==PAGE_SETTINGS,"about OK returns settings");
+    host_tick(300);
     host_key(KEY_DOWN); host_key(KEY_OK);
     CHECK(ui_host_modal()==3,"reset opens confirmation");
     host_key(KEY_OK); CHECK(ui_host_modal()==0 && resets==0,"reset default cancel");

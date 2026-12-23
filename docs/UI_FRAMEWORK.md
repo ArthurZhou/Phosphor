@@ -376,4 +376,5 @@ void model_adjust_trig_level(int delta);
 - 绘图顺序：触发电平、水平位置、零位标记先绘制，波形/余辉后绘制，避免位置标记遮挡波形。
 - 档位回读一致性：`phosphor_usb.c` 处理 `0x0D` 时立即把目标值写入 `CFG` 对应字段并置 `g_set_force=1`，主循环 `phosphor_param_poll` 仍负责 `VGAIN_SET` 与 UI 事件；`0x08` 回读若遇到 `tx_active` 则存入 `pending_ram_*`，在当前帧发送完成后补发。
 - 上位机：host-rs 的 `ReadSettings(token)`/`Settings(bytes, token)` 使用 epoch 忽略陈旧回读，直设后不立即回读；按键后延迟 380ms 再回读。Python 上位机增加 `_gear_epoch`、待确认目标保护与 `_ram_lock` 串行化，并丢弃无等待者的陈旧 128 字节回读。
-- 构建：`-Oz -mfloat-abi=hard -mfpu=fpv4-sp-d16`，`ui_model.c` 提供 `__aeabi_memcpy`；R1 补丁 34328B（Flash 余量 7912B），`.bss` 1896B（余量 420B），静态检查 16 项通过。
+- 关于页：`ui_page_about.c` 引入 `logo_wide.c` 双位平面，在卡片顶部居中绘制 168×54 大号 logo（主文色 P+字标、品牌绿点）；`build.sh` 与宿主机测试均已链接该资源。
+- 构建：`-Oz -mfloat-abi=hard -mfpu=fpv4-sp-d16`，`ui_model.c` 提供 `__aeabi_memcpy`；静态检查 16 项通过。
