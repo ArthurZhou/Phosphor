@@ -21,27 +21,36 @@ ENTRY(hook)
 MEMORY
 {
   PATCH_FLASH (rx) : ORIGIN = 0x08035B00, LENGTH = 0x0000A500   /* 至 0x0803FFFF */
-  PATCH_RAM   (rw) : ORIGIN = 0x2000B800, LENGTH = 0x00000800   /* 至 0x2000BFFF */
+  PATCH_RAM   (rw) : ORIGIN = 0x2000B600, LENGTH = 0x00000A00   /* 至 0x2000BFFF */
 }
 
 SECTIONS
 {
   /* push_band 函数体 0x08008E64 + 4：img_hook.S 的 b.w 落点。
+   * push_epilogue 为 0x08008EDA：fast_lcd_hook.S 的 b.w 落点。
+   * clear_epilogue 为 0x0801142C：fast_clear_hook.S 的 b.w 落点。
    * 必须由链接器解析（汇编期地址未知，直接写立即数会报越界）。 */
   push_body = 0x08008E68;
+  push_epilogue = 0x08008EDA;
+  clear_epilogue = 0x0801142C;
+  draw_block_body = 0x08017420;
 
   .text :
   {
-    /* 三个入口仅由向量表从外部跳入，没有 C 语言引用，
+    /* 入口仅由向量表或补丁指令从外部跳入，没有 C 语言引用，
      * 需显式保留，否则 --gc-sections 会将其删除 */
     KEEP(*(.text.hook))
-    KEEP(*(.text.hook_about))
-    KEEP(*(.text.img_hook))
+    KEEP(*(.text.ui_isr))
+    KEEP(*(.text.ui_task))
+    KEEP(*(.text.ui_input))
     KEEP(*(.text.usb_irq))
     KEEP(*(.text.fault))
     *(.text)
     *(.text.*)
   } > PATCH_FLASH
+
+  . = ALIGN(4);
+  __rodata_start = .;
 
   .rodata :
   {

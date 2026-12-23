@@ -196,7 +196,7 @@ def render_ascii_char(font, ch, size, threshold, dx=0, dy=0):
         scale = 4
         try:
             import PIL.ImageFont as _IF
-            fbig = _IF.truetype(font.path, size * scale)
+            fbig = _IF.truetype(font.path, size * scale, index=getattr(font, 'index', 0))
         except Exception:
             fbig = font
         img = Image.new('L', (W * scale, H * scale), 0)
@@ -241,10 +241,10 @@ def ascii_art(grid, label=''):
     return '\n'.join(lines)
 
 
-def load_font(path, size):
+def load_font(path, size, index=0):
     from PIL import ImageFont
-    # ttc 可带序号：msyh.ttc 里 0 = 常规
-    return ImageFont.truetype(path, size)
+    # ttc 可带序号：如 Sarasa-Regular.ttc 里 index=25 为 Sarasa Term SC Regular
+    return ImageFont.truetype(path, size, index=index)
 
 
 def main():
@@ -254,6 +254,8 @@ def main():
     ap.add_argument('--list', action='store_true', help='列出三档字库信息')
     ap.add_argument('--dump', metavar='TEXT', help='打印指定文字在现有字库中的点阵')
     ap.add_argument('--font', help='TTF/TTC 字体文件路径')
+    ap.add_argument('--font-index', type=int, default=0,
+                    help='TTC 字体集合内的索引（默认 0；Sarasa-Regular.ttc 中 25 = Term SC Regular）')
     ap.add_argument('--size', type=int, choices=sorted(FONTS),
                     help='只改一档字号（省略则三档全改）')
     ap.add_argument('--no-ascii-12', action='store_true',
@@ -320,7 +322,7 @@ def main():
     for size in cjk_sizes:
         base, stride, _ = FONTS[size]
         chars = entries(data, size)
-        font = load_font(fontpath, size)
+        font = load_font(fontpath, size, a.font_index)
         miss = 0
         for i, ch in enumerate(chars):
             if ch == '\uFFFD' or ch in SYMBOLS_KEEP:
@@ -360,7 +362,7 @@ def main():
         [s for s in sizes if s != 12]
     for size in ascii_sizes:
         base, stride, rows, rowbytes = ASCII_FONTS[size]
-        font = load_font(fontpath, size)
+        font = load_font(fontpath, size, a.font_index)
         # 自动基线校准：以 '0' 的底边对齐原厂基线
         shift = ascii_baseline_shift(font, size, a.threshold)
         for i in range(ASCII_COUNT):
@@ -392,7 +394,7 @@ def main():
         print('\n改后点阵：')
         for size in sizes:
             chars = entries(data, size)
-            font = load_font(fontpath, size)
+            font = load_font(fontpath, size, a.font_index)
             for ch in a.preview:
                 if ch in chars:
                     if size not in cjk_sizes:
@@ -452,7 +454,7 @@ def make_sheet(data, fontpath, threshold, dx, dy, out_png, text=None):
 
     for ri, size in enumerate(sizes):
         chars = entries(data, size)
-        font = load_font(fontpath, size)
+        font = load_font(fontpath, size, a.font_index)
         y0 = pad + ri * (cell + pad)
         for ci, ch in enumerate(text):
             # 原厂（青绿）

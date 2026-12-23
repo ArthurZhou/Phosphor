@@ -55,20 +55,29 @@ LIB=tools/build/at32lib
 OBJ=tools/build/obj
 FW=tools/fw
 
-CC="clang --target=arm-none-eabi -mcpu=cortex-m4 -mthumb -O2 -ffreestanding \
+CC="clang --target=arm-none-eabi -mcpu=cortex-m4 -mthumb -Oz -mfloat-abi=hard -mfpu=fpv4-sp-d16 -ffreestanding \
     -fno-builtin -nostdlib -fshort-enums -ffunction-sections -fdata-sections \
     -fno-common -std=gnu11 -Wall -Wno-unused-function -Wno-unused-variable \
     -DAT32F435CCT7"
-INC="-I${FW} -I${FW}/usb -I${LIB}/usb/inc -I${LIB}/usb/cdc \
+if [ -n "$NO_UI_ANIM" ]; then
+  CC="$CC -DNO_UI_ANIM"
+fi
+INC="-I${FW} -I${FW}/ui -I${FW}/usb -I${LIB}/usb/inc -I${LIB}/usb/cdc \
      -I${LIB}/at32/inc -I${LIB}/cmsis -I${LIB}/cmsis/core"
 
 SRCS="
   ${FW}/hook.c
   ${FW}/img.c
-  ${FW}/img_hook.S
-  ${FW}/about_logo.c
-  ${FW}/hook_about.S
-  ${FW}/logo_wide.c
+  ${FW}/fast_lcd.c
+  ${FW}/ui/ui_anim.c
+  ${FW}/ui/ui_model.c
+  ${FW}/ui/ui_gfx.c
+  ${FW}/ui/ui_core.c
+  ${FW}/ui/ui_page_scope.c
+  ${FW}/ui/ui_page_menu.c
+  ${FW}/ui/ui_page_siggen.c
+  ${FW}/ui/ui_page_settings.c
+  ${FW}/ui/ui_page_about.c
   ${FW}/usb/phosphor_usb.c
   ${LIB}/usb/src/usb_core.c
   ${LIB}/usb/src/usbd_core.c
@@ -115,14 +124,31 @@ if [ -n "$NO_IMG" ]; then
   IMG_FLAG="--no-img"
   echo "  [i] NO_IMG 已设置：不安装画面流钩子（对照版）"
 fi
+FAST_LCD_FLAG=""
+if [ -n "$NO_FAST_LCD" ]; then
+  FAST_LCD_FLAG="--no-fast-lcd"
+  echo "  [i] NO_FAST_LCD 已设置：回退原厂逐像素推送"
+fi
+FRCTRL2_FLAG=""
+if [ -n "$LCD_FRCTRL2" ]; then
+  FRCTRL2_FLAG="--lcd-frctrl2 $LCD_FRCTRL2"
+  echo "  [i] LCD_FRCTRL2 已设置：$LCD_FRCTRL2"
+fi
+NEW_UI_FLAG=""
+if [ -n "$NO_NEW_UI" ]; then
+  NEW_UI_FLAG="--no-new-ui"
+  echo "  [i] NO_NEW_UI 已设置：保留原厂主界面"
+fi
 python tools/patch.py "$SRC" -o "${TMP}/patched.bin" \
     --stub "${FW}/phosphor_patch.bin" --sym "${FW}/phosphor_patch.sym" \
-    --hook-site 0x0801A7BC $IMG_FLAG
+    --hook-site 0x0801A7BC $IMG_FLAG $FAST_LCD_FLAG $FRCTRL2_FLAG $NEW_UI_FLAG
 
 echo "=== 6/6 改写版本号并自检 ==="
 python tools/set_version.py "${TMP}/patched.bin" "$VER_STR" -o "$OUT" | tail -3
-python tools/verify_patch.py "$OUT" --sym "${FW}/phosphor_patch.sym" \
-    --hook-site 0x0801A7BC --orig 0x08008EE0 | tail -12
+VERIFY_PY="${VERIFY_PY:-python}"
+"$VERIFY_PY" -c "import capstone" 2>/dev/null || [ ! -x /tmp/phos_venv/bin/python ] || VERIFY_PY=/tmp/phos_venv/bin/python
+"$VERIFY_PY" tools/verify_patch.py "$OUT" --sym "${FW}/phosphor_patch.sym" \
+    --hook-site 0x0801A7BC --orig 0x08008EE0 | tail -20
 
 rm -f "${TMP}/patched.bin"
 
@@ -138,28 +164,44 @@ rm -f "${TMP}/patched.bin"
 echo
 echo "=== 7/7 主题与字形 ==="
 THEME_PRESET="${THEME_PRESET:-phosphor2}"
-python tools/set_theme.py "$OUT" --preset "$THEME_PRESET" | tail -5
+python tools/set_theme.py "$OUT" --preset "$THEME_PRESET" --no-labels | tail -5
 
 SARASA_FONT="${SARASA_FONT:-}"
+SARASA_IDX="${SARASA_FONT_INDEX:-0}"
 if [ -z "$SARASA_FONT" ]; then
-  # 只认 SC Regular（R14 定稿所用）；CL/Bold 变体字宽与字重都不同，不能替代
   for cand in "$ROOT"/tools/fonts/SarasaTermSC-Regular.ttf \
               "$HOME"/Downloads/SarasaTerm-TTF-*/SarasaTermSC-Regular.ttf \
               "$HOME"/Downloads/SarasaTerm-TTF-*/*TermSC-Regular.ttf; do
-    if [ -f "$cand" ]; then SARASA_FONT="$cand"; break; fi
+    if [ -f "$cand" ]; then SARASA_FONT="$cand"; SARASA_IDX=0; break; fi
   done
+fi
+if [ -z "$SARASA_FONT" ] && [ -f /usr/share/fonts/sarasa-gothic/Sarasa-Regular.ttc ]; then
+  SARASA_FONT=/usr/share/fonts/sarasa-gothic/Sarasa-Regular.ttc
+  SARASA_IDX=25
 fi
 
 if [ -n "$SARASA_FONT" ] && [ -f "$SARASA_FONT" ]; then
   FONT_PY=python
   python -c "import PIL" 2>/dev/null || \
     FONT_PY="$LOCALAPPDATA/Programs/Python/Python312/python.exe"
-  echo "  字库: $SARASA_FONT"
-  "$FONT_PY" tools/set_font.py "$OUT" --font "$SARASA_FONT" | tail -7
+  echo "  字库: $SARASA_FONT (index=$SARASA_IDX)"
+  "$FONT_PY" tools/set_font.py "$OUT" --font "$SARASA_FONT" --font-index "$SARASA_IDX" | tail -7
 else
   echo "  [!!] 未找到 Sarasa 字体，本次跳过字形替换（主题色已套用）。"
   echo "       用 SARASA_FONT=<ttf 路径> 指定，或放到 tools/fonts/ 下。"
 fi
+
+# 主题标签写入曾覆盖补丁字符串区（Half-Wave 被改成其他文字），构建末尾兜底检查。
+python - "$OUT" <<'PYCHECK'
+import sys
+d = open(sys.argv[1], 'rb').read()
+need = [b'Half-Wave\x00', b'CHRG\x00', b'OUTPUT ERROR\x00']
+missing = [n for n in need if n not in d]
+if missing:
+    print("  [XX] 补丁字符串被覆盖: %s" % ", ".join(n[:-1].decode() for n in missing))
+    sys.exit(1)
+print("  [OK] 补丁关键字符串完整（Half-Wave / CHRG / OUTPUT ERROR）")
+PYCHECK
 
 echo
 echo "产物: $OUT"

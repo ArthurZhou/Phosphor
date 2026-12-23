@@ -13,7 +13,7 @@ import sys
 
 
 def check_layout(elf: str) -> int:
-    RAM_BASE = 0x2000B800      # 补丁变量区：初始 SP(0x2000B580) 之上，不侵占原厂栈
+    RAM_BASE = 0x2000B600      # 补丁变量区：初始 SP(0x2000B580) 之上，不侵占原厂栈
     RAM_END = 0x2000C000
     out = subprocess.run(["llvm-nm", "-n", elf],
                          capture_output=True, text=True).stdout
@@ -25,7 +25,7 @@ def check_layout(elf: str) -> int:
                 sym[p[2]] = int(p[0], 16)
             except ValueError:
                 pass
-    need = ["hook", "usb_irq", "fault_stub", "hook_about", "__data_lma",
+    need = ["hook", "usb_irq", "fault_stub", "__data_lma",
             "__data_start", "__data_end", "__bss_start", "__bss_end",
             "__fault_rec"]
     miss = [n for n in need if n not in sym]
@@ -35,7 +35,8 @@ def check_layout(elf: str) -> int:
     print("  hook      0x%08X" % sym["hook"])
     print("  usb_irq   0x%08X" % sym["usb_irq"])
     print("  fault     0x%08X" % sym["fault_stub"])
-    print("  about     0x%08X  (hook_about)" % sym["hook_about"])
+    if "hook_about" in sym:
+        print("  about     0x%08X  (hook_about)" % sym["hook_about"])
     print("  .data     %d 字节 (0x%08X..0x%08X)  初值 @0x%08X"
           % (sym["__data_end"] - sym["__data_start"], sym["__data_start"],
              sym["__data_end"], sym["__data_lma"]))

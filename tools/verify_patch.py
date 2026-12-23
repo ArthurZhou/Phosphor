@@ -75,7 +75,7 @@ def main():
     for i, ins in enumerate(first):
         # clang 对 hook 末尾的 ORIG() 可能生成 blx r，也可能 movw/movt + bx r
         if ins.mnemonic in ("blx", "bx") and ins.operands and ins.operands[0].type == ARM_OP_REG:
-            # 回看前两条 movw/movt
+            # 回看前两条 movw/movt，或 PC 相对 ldr 字面量（-Oz 生成）
             lo = hi = None
             for j in range(max(0, i - 3), i):
                 m = first[j]
@@ -83,7 +83,12 @@ def main():
                     lo = m.operands[1].imm & 0xFFFF
                 elif m.mnemonic == "movt":
                     hi = m.operands[1].imm & 0xFFFF
-            if lo is not None and hi is not None:
+                elif m.mnemonic.startswith("ldr") and m.operands[-1].type == ARM_OP_MEM \
+                        and m.operands[-1].mem.base == ARM_REG_PC:
+                    ad = ((m.address + 4) & ~3) + m.operands[-1].mem.disp
+                    if 0 <= ad - BASE < len(d) - 4:
+                        blx_tgt = struct.unpack_from("<I", d, ad - BASE)[0]
+            if blx_tgt is None and lo is not None and hi is not None:
                 blx_tgt = (hi << 16) | lo
             break
     if blx_tgt is None:
@@ -104,7 +109,9 @@ def main():
         for line in open(a.sym):
             p = line.split()
             if len(p) == 3:
-                if p[2] == "__data_lma":
+                if p[2] == "__rodata_start":
+                    text_end = int(p[0], 16)
+                elif p[2] == "__data_lma" and text_end is None:
                     text_end = int(p[0], 16)
                 if p[1] in ("b", "B", "d", "D") \
                         and not p[2].startswith("__fault_rec"):
@@ -141,6 +148,30 @@ def main():
         "0x%08X 已改为跳 0x%08X" % (HOOK_CALL_ADDR, STUB_ADDR),
         "0x%08X 的跳转目标异常：%s" % (HOOK_CALL_ADDR, hex(tgt) if tgt else "解析失败"))
 
+    # ---- 3a. 新 UI 输入/调度/SysTick 接管 ----
+    if a.sym:
+        syms = {}
+        for line in open(a.sym):
+            q = line.split()
+            if len(q) == 3:
+                try:
+                    syms[q[2]] = int(q[0], 16)
+                except ValueError:
+                    pass
+        for site, name, orig in ((0x0801A7B0, "ui_input_task", 0x08009500),
+                                 (0x0801A7B4, "ui_menu_task", 0x0800B544)):
+            if name in syms:
+                ii = list(md.disasm(d[site - BASE:site - BASE + 4], site))
+                tt = ii[0].operands[0].imm if ii and ii[0].mnemonic in ("bl", "b") else None
+                chk(tt == syms[name],
+                    "0x%08X 已改为跳 %s (0x%08X)" % (site, name, syms[name]),
+                    "0x%08X 跳转目标异常：%s，预期 %s" % (site, hex(tt) if tt else "解析失败", name))
+        if "ui_systick_isr" in syms:
+            vec = struct.unpack_from("<I", d, 0x0800703C - BASE)[0]
+            chk(vec == (syms["ui_systick_isr"] | 1),
+                "SysTick 向量 -> ui_systick_isr (0x%08X)" % vec,
+                "SysTick 向量异常：0x%08X，预期 ui_systick_isr|1" % vec)
+
     # ---- 3b. push_band 画面流钩子 ----
     img_addr = None
     if a.sym:
@@ -169,6 +200,77 @@ def main():
                 % (hex(stgt) if stgt else "解析失败"))
     elif struct.unpack_from("<HH", d, 0x08008E64 - BASE) != (0xB580, 0xB082):
         warn.append("push_band 序言 0x08008E64 已改动，但补丁无 img_hook 符号")
+
+    # ---- 3c. fast_lcd_hook 快速突发推屏钩子 ----
+    fast_addr = None
+    if a.sym:
+        for line in open(a.sym):
+            p = line.split()
+            if len(p) >= 3 and p[2] == "fast_lcd_hook":
+                fast_addr = int(p[0], 16)
+    if fast_addr:
+        foff = 0x08008E98 - BASE
+        fi = list(md.disasm(d[foff:foff + 4], 0x08008E98))
+        ftgt = fi[0].operands[0].imm if fi and fi[0].mnemonic in ("b", "b.w") else None
+        if ftgt == fast_addr:
+            chk(True, "push_band 像素循环 0x08008E98 -> b.w fast_lcd_hook (0x%08X)" % fast_addr, "")
+            fcode = list(md.disasm(d[fast_addr - BASE:fast_addr - BASE + 12], fast_addr))
+            fseq = [i.mnemonic for i in fcode[:2]]
+            chk(len(fcode) >= 2 and fseq[0] == "bl"
+                and fseq[1] in ("b", "b.w")
+                and fcode[1].operands[0].imm == 0x08008EDA,
+                "fast_lcd_hook 调用 fast_push_pixels 后跳回尾声 0x08008EDA",
+                "fast_lcd_hook 序列异常：%s" % " ".join(fseq))
+        elif struct.unpack_from("<HH", d, foff) == (0x2000, 0x9001):
+            warn.append("push_band 未装 fast_lcd_hook（对照版 --no-fast-lcd）")
+        else:
+            chk(False, "", "push_band 0x08008E98 跳转目标异常：%s"
+                % (hex(ftgt) if ftgt else "解析失败"))
+
+    # ---- 3d. fast_clear_hook 快速 16-bit 清屏钩子 ----
+    clear_addr = None
+    if a.sym:
+        for line in open(a.sym):
+            p = line.split()
+            if len(p) >= 3 and p[2] == "fast_clear_hook":
+                clear_addr = int(p[0], 16)
+    if clear_addr:
+        coff = 0x0801140C - BASE
+        ci = list(md.disasm(d[coff:coff + 4], 0x0801140C))
+        ctgt = ci[0].operands[0].imm if ci and ci[0].mnemonic in ("b", "b.w") else None
+        if ctgt == clear_addr:
+            chk(True, "clear_screen 0x0801140C -> b.w fast_clear_hook (0x%08X)" % clear_addr, "")
+            ccode = list(md.disasm(d[clear_addr - BASE:clear_addr - BASE + 12], clear_addr))
+            cseq = [i.mnemonic for i in ccode[:2]]
+            chk(len(ccode) >= 2 and cseq[0] == "bl"
+                and cseq[1] in ("b", "b.w")
+                and ccode[1].operands[0].imm == 0x0801142C,
+                "fast_clear_hook 调用 fast_clear_pixels 后跳回尾声 0x0801142C",
+                "fast_clear_hook 序列异常：%s" % " ".join(cseq))
+        elif struct.unpack_from("<HH", d, coff) == (0x9402, 0xE7FF):
+            warn.append("clear_screen 未装 fast_clear_hook（对照版 --no-fast-lcd）")
+        else:
+            chk(False, "", "clear_screen 0x0801140C 跳转目标异常：%s"
+                % (hex(ctgt) if ctgt else "解析失败"))
+
+    # ---- 3e. draw_block_hook 全新 Phosphor 主界面钩子 ----
+    db_addr = None
+    if a.sym:
+        for line in open(a.sym):
+            p = line.split()
+            if len(p) >= 3 and p[2] == "draw_block_hook":
+                db_addr = int(p[0], 16)
+    if db_addr:
+        doff = 0x0801741C - BASE
+        di = list(md.disasm(d[doff:doff + 4], 0x0801741C))
+        dtgt = di[0].operands[0].imm if di and di[0].mnemonic in ("b", "b.w") else None
+        if dtgt == db_addr:
+            chk(True, "draw_block 0x0801741C -> b.w draw_block_hook (0x%08X)" % db_addr, "")
+        elif struct.unpack_from("<HH", d, doff) == (0xB510, 0xB086):
+            warn.append("draw_block 未装 draw_block_hook（对照版 --no-new-ui）")
+        else:
+            chk(False, "", "draw_block 0x0801741C 跳转目标异常：%s"
+                % (hex(dtgt) if dtgt else "解析失败"))
 
     # ---- 4. USB 向量 ----
     v = struct.unpack_from("<I", d, VECTOR_ADDR - BASE)[0]

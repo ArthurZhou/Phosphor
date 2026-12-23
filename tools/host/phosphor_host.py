@@ -117,6 +117,8 @@ class PhosphorHost:
         self.ctrl = None
         self._io_lock = threading.Lock()     # 串口写互斥（读全部走采集线程）
         self._ram_pending: list = []         # 等待 0x08 应答的 (长度, 事件, 结果)
+        self._ram_lock = threading.Lock()    # 0x08 回读串行化，避免旧应答错配
+        self._gear_epoch = 0                 # 每次直设/按键递增，丢弃陈旧回读
         self.step_index: dict = {}           # 最近一次回读到的各角色档位索引
         self._cmd_pending: dict = {}         # 已下达未校正的直设 (目标, 时间)
         self._uiq: queue.Queue = queue.Queue()   # 后台线程 → Tk 线程的回调
@@ -549,6 +551,7 @@ class PhosphorHost:
         if code is None:
             self._status("未知档位角色：%s" % role)
             return
+        self._gear_epoch += 1
         try:
             self._wr(bytes([proto.CMD_SET_PARAM, code, target]))
         except Exception as exc:
@@ -590,6 +593,7 @@ class PhosphorHost:
         """后台回读当前档位并同步到面板与换算表（不打断采集）。"""
         if self.ctrl is None or self.link is None:
             return
+        epoch = self._gear_epoch
 
         def run():
             st = None
@@ -597,23 +601,38 @@ class PhosphorHost:
                 st = self.ctrl.read()
             except Exception:
                 pass
-            self._ui(self._apply_steps, st)
+            self._ui(self._apply_steps, st, epoch)
 
         threading.Thread(target=run, daemon=True).start()
 
-    def _apply_steps(self, st):
+    def _apply_steps(self, st, epoch=None):
         """把回读到的设置结构反映到面板，并同步主机侧换算用的档位。"""
         if st is None:
             # 流模式下 0x08 应答会被憋到停流，超时是常态；直设已乐观更新
             # 过面板，这里静默跳过，等下一次回读成功再校正。
             return
+        if epoch is not None and epoch != self._gear_epoch:
+            return                       # 直设/按键之后发出的回读才有效
         changed = False
+        now = time.time()
         for role, var in self.step_vars.items():
             e = (self.layout or {}).get("roles", {}).get(role)
             if not e:
                 continue
             table = self._step_table(role)
             idx = st[e["offset"]]
+            want = self._cmd_pending.get(role)
+            if want is not None:
+                target, ts = want
+                if now - ts < 5.0 and idx != target:
+                    # 旧固件可能在 0x0D 生效前就回了 0x08（旧值），或流模式下
+                    # 回读滞后。保持刚下达的乐观显示，不把界面弹回去。
+                    self._status("等待设备确认 %s → %s（回读 %d）" %
+                                 (steps.ROLE_NAMES.get(role, role),
+                                  table[target] if 0 <= target < len(table) else target,
+                                  idx))
+                    continue
+                self._cmd_pending.pop(role, None)
             self.step_index[role] = idx
             if table and 0 <= idx < len(table):
                 var.set("%s  (%d)" % (table[idx], idx))
@@ -622,14 +641,6 @@ class PhosphorHost:
                     combo.set(table[idx])     # set 不触发选择事件
             else:
                 var.set("索引 %d" % idx)
-            # 直设后的校正：字段没走到目标说明固件没吃下 0x0D。只查 5 秒
-            # 内的命令 —— 流模式下回读会被憋到停流，陈旧记录不算数。
-            want = self._cmd_pending.pop(role, None)
-            if want is not None and time.time() - want[1] < 5.0 \
-                    and idx != want[0]:
-                self._status("设备停在索引 %d，没有应用 %s=%d —— "
-                             "需要 R23 以上固件支持命令 0x0D"
-                             % (idx, steps.ROLE_NAMES.get(role, role), want[0]))
             # 注意 gear 的键是 vertical（测量换算沿用的老名字），不是 voltage
             key = {"voltage": "vertical", "probe": "probe"}.get(role, "timebase")
             if self.gear.get(key) != idx:
@@ -701,6 +712,7 @@ class PhosphorHost:
             if not messagebox.askyesno("确认", tip):
                 self._status("已取消")
                 return
+        self._gear_epoch += 1
         try:
             self.link.write(bytes([proto.CMD_KEY, code]))
         except Exception as exc:
@@ -763,6 +775,7 @@ class PhosphorHost:
             self.port_name = port
 
         self.parser = proto.FrameParser()
+        self._gear_epoch += 1
         # 控制器始终建立：即使没有布局，「读设置」也需要它（只需要基址）。
         # 布局缺失时 roles 为空，档位下拉保持禁用，等「识别档位」填。
         ctrl_layout = self.layout or {
@@ -800,6 +813,7 @@ class PhosphorHost:
         self.ctrl = None
         self._streaming = False
         self._screen_live = False
+        self._gear_epoch += 1
         self._ram_pending.clear()        # 未应答的回读等待者自行超时返回
         self._cmd_pending.clear()
         if hasattr(self, "btn_link"):
@@ -827,43 +841,46 @@ class PhosphorHost:
     def _serve_ram(self, frame) -> bool:
         """把 0x08 应答交给等待者，不进波形队列。
 
-        按长度匹配：回读是设置窗口 128 字节或单字段 1 字节，与波形帧
-        （301 / 1000 点）不重叠，等待窗口又只有几百毫秒，误配不成立。
+        回读应答 flags=0；设置窗口 128 字节。无等待者的陈旧 128 字节应答
+        直接丢弃，避免落进波形队列或错配给下一次请求。
         """
+        is_raw = (frame.flags & (proto.FLAG_LIVE | proto.FLAG_SCREEN |
+                                 proto.FLAG_IMG | proto.FLAG_SETTINGS)) == 0
         if not self._ram_pending:
-            return False
+            return bool(is_raw and frame.count == 128)
         for entry in list(self._ram_pending):
             n, ev, holder = entry
-            if frame.count == n and not ev.is_set():
+            if is_raw and frame.count == n and not ev.is_set():
                 holder[0] = bytes(frame.samples)
                 ev.set()
                 return True
-        return False
+        return bool(is_raw and frame.count == 128)
 
     def _ram_read(self, addr: int, n: int, timeout: float = 0.6):
         """命令 0x08 的读回走采集线程：不独占串口，采集不断流。
 
-        StepController 通过 ram_read 钩子调用这里；写入只占一把写锁，
-        应答由 _reader_loop 解析后按长度分发给等待者。超时返回 None。
+        串行化回读请求：设备按 FIFO 回复且没有请求编号，若两个同长度
+        请求同时在途，超时后的旧应答可能被错配给新请求，导致档位回弹。
         """
-        link = self.link
-        if link is None:
-            return None
-        ev = threading.Event()
-        holder: list = [None]
-        entry = (n, ev, holder)
-        self._ram_pending.append(entry)
-        try:
-            self._wr(bytes([proto.CMD_RAMREAD])
-                     + int(addr).to_bytes(4, "little") + bytes([n]))
-        except Exception:
+        with self._ram_lock:
+            link = self.link
+            if link is None:
+                return None
+            ev = threading.Event()
+            holder: list = [None]
+            entry = (n, ev, holder)
+            self._ram_pending.append(entry)
+            try:
+                self._wr(bytes([proto.CMD_RAMREAD])
+                         + int(addr).to_bytes(4, "little") + bytes([n]))
+            except Exception:
+                if entry in self._ram_pending:
+                    self._ram_pending.remove(entry)
+                return None
+            ok = ev.wait(timeout)
             if entry in self._ram_pending:
                 self._ram_pending.remove(entry)
-            return None
-        ok = ev.wait(timeout)
-        if entry in self._ram_pending:
-            self._ram_pending.remove(entry)
-        return bytes(holder[0]) if ok and holder[0] is not None else None
+            return bytes(holder[0]) if ok and holder[0] is not None else None
 
     # -------------------------------------------------------------- 采集控制
     def _start(self):

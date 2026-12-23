@@ -17,3 +17,14 @@ echo "  $EXE  $(wc -c < "$EXE") 字节"
 
 echo "== 运行并比对 =="
 python tools/test/img_check.py
+
+echo "== UI 状态机/渲染宿主机测试 =="
+UIEXE=tools/test/ui_host_test
+if command -v clang >/dev/null 2>&1; then UICC=clang; else UICC="$CC"; fi
+"$UICC" -DUI_HOST_TEST -I tools/fw/ui -O1 -g -Wall -Wextra \
+    tools/fw/ui/ui_anim.c tools/fw/ui/ui_gfx.c tools/fw/ui/ui_core.c \
+    tools/fw/ui/ui_page_scope.c tools/fw/ui/ui_page_menu.c \
+    tools/fw/ui/ui_page_siggen.c tools/fw/ui/ui_page_settings.c \
+    tools/fw/ui/ui_page_about.c tools/test/ui_host_test.c -o "$UIEXE"
+"$UIEXE"
+rm -f "$UIEXE"

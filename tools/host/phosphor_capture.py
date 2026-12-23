@@ -45,7 +45,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import phosphor_proto as proto
 
 SCR_W, SCR_H = 320, 240
-DEFAULT_ARM_BANDS = 64          # 与固件 IMG_SWEEP_BANDS 一致
+DEFAULT_ARM_BANDS = 1024        # 与固件 IMG_SWEEP_BANDS 一致（新 UI 整屏 960 块）
 
 
 # ------------------------------------------------------------------ 画布
@@ -192,21 +192,35 @@ def capture_image(link, parser, args) -> int:
     link.flush()
 
     band_frames = []
-    print("  已武装，等待页面重绘（菜单页通常 3~6 块、1 秒内；主界面约 5 秒）…",
+    row_fill = [0] * SCR_H
+    print("  已武装，等待当前界面重绘（整屏约 960 块，约 3~6 秒）…",
           flush=True)
 
     t0 = time.time()
     last = t0
     reported = 0
+    full = False
     while time.time() - t0 < args.timeout:
         frames = read_frames(link, parser, 1.0)
         new = [f for f in frames if f.is_image]
         if new:
             band_frames.extend(new)
             last = time.time()
+            for f in new:
+                d = proto.decode_band(f.samples)
+                if d is None:
+                    continue
+                bx, by, bw, bh, _ = d
+                for j in range(bh):
+                    yy = by + j
+                    if 0 <= yy < SCR_H:
+                        row_fill[yy] = min(SCR_W, row_fill[yy] + bw)
             if len(band_frames) - reported >= 16:
                 reported = len(band_frames)
                 print("  已收 %2d 块 …" % len(band_frames), flush=True)
+            if all(n >= SCR_W for n in row_fill):
+                full = True
+                break                   # 整屏像素已覆盖，立即收尾
         if len(band_frames) >= args.bands:
             break
         if band_frames and (time.time() - last) > 2.0:
@@ -238,8 +252,9 @@ def capture_image(link, parser, args) -> int:
         canvas.put(x, y, w, h, px)
 
     dur = time.time() - t0
-    print("  收到块 %d（去重后 %d），异常 %d，用时 %.1fs"
-          % (len(band_frames), len(latest), bad, dur))
+    print("  收到块 %d（去重后 %d），异常 %d，用时 %.1fs%s"
+          % (len(band_frames), len(latest), bad, dur,
+             "（整屏完成）" if full else ""))
     print("  覆盖：整行 %d/240 行，全空 %d 行，半行 %d 行"
           % (canvas.covered_rows(), len(canvas.gap_rows()),
              len(canvas.partial_rows())))
@@ -249,7 +264,7 @@ def capture_image(link, parser, args) -> int:
     if gaps:
         print("  完全没数据的行为 %s" % _ranges(gaps))
 
-    # 波形 8 条带是常态刷新（(0,20+25i,320,26)），只有它们说明页面重绘没生效。
+    # 旧版固件的 8 条波形带（(0,20+25i,320,26)）如今不再出现；仅作兼容诊断。
     waveish = {(0, 20 + 25 * i, 320, 26) for i in range(8)}
     n_wave = sum(1 for b in latest if b in waveish)
     n_other = len(latest) - n_wave
@@ -370,7 +385,7 @@ def main() -> int:
     ap.add_argument("-o", "--out", help="输出文件：image→png/bmp，其余→csv")
     ap.add_argument("-n", "--count", type=int, default=1, help="帧数（raw/screen）")
     ap.add_argument("--bands", type=int, default=DEFAULT_ARM_BANDS,
-                    help="画面块预算（默认 %d；主界面约 40 块，菜单页 3~6 块）" % DEFAULT_ARM_BANDS)
+                    help="画面块预算（默认 %d；新 UI 整屏约 960 块，含一帧余量）" % DEFAULT_ARM_BANDS)
     ap.add_argument("--key", type=int, metavar="N",
                     help="抓画面前先注入键码 N（一般不需要，固件会自动请求页面重绘）")
     ap.add_argument("--timeout", type=float, default=25.0, help="总等待秒数")

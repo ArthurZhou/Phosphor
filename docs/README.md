@@ -21,6 +21,8 @@
 | [PROTOCOL.md](PROTOCOL.md) | 数据通道协议：命令、帧格式、标志位、校验语义、扩展规则 |
 | [USB_STACK.md](USB_STACK.md) | USB 栈：官方库来源与改造、时钟、端点、中断、发送状态机 |
 | [UI_PATCH.md](UI_PATCH.md) | 界面改写：调色板、字形、关于页、菜单裁剪、扁平化 |
+| [UI_DESIGN.md](UI_DESIGN.md) | DSO-153 机身视觉与交互提案、按键状态、验收脚本及[离线样机](UI_DEMO.html) |
+| [UI_FRAMEWORK.md](UI_FRAMEWORK.md) | 新 UI 框架设计：模块划分、无帧缓冲行渲染、脏行调度、可打断缓动动画 |
 | [RELEASING.md](RELEASING.md) | 仓库边界、依赖获取、发布步骤、产物检查清单 |
 
 建议顺序：DEVELOPMENT → PROTOCOL → USB_STACK → UI_PATCH → RELEASING。

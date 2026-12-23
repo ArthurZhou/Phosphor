@@ -1,0 +1,227 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Phosphor · DSO-153 交互样机</title>
+<style>
+*{box-sizing:border-box}body{background:#0a1117;color:#e1ebe9;font:15px/1.6 system-ui;margin:5vh auto;padding:0 16px;max-width:700px}
+header{display:flex;align-items:baseline;justify-content:space-between}h1{font:600 21px monospace;letter-spacing:2px}
+small,p{color:#9caeb8}canvas{width:100%;image-rendering:pixelated;border:8px solid #233039;border-radius:10px}
+nav{display:grid;grid-template-columns:repeat(5,1fr);gap:6px}button{font:bold 14px monospace;color:inherit;border:1px solid #3b4c55;background:#19252d;border-radius:6px;padding:12px 0;cursor:pointer}
+button:hover,button:active{color:#00ff94;border-color:currentColor}output{display:block;color:#6cfabd;margin:14px 0}p{font-size:13px}
+</style>
+<header><h1>PHOSPHOR</h1><small>DSO-153　/　交互样机</small></header>
+<canvas width="320" height="240" aria-label="设备模拟屏"></canvas>
+<output aria-live="polite"></output><nav></nav>
+<p>方向键模拟拨轮与上下键，Enter 确认，Esc 返回，空格运行或暂停。M / A / E / I 对应模式、自动、边沿和详情。单次模式按 T 模拟触发。刷新网页复位。</p>
+<p>演示数据 · 不连接设备。信号源只演示操作，预览为示意。字体与动画以机身为准。</p>
+<script>
+const ctx=document.querySelector('canvas').getContext('2d')
+const bg='#000808',bar='#081019',card='#102029',active='#082821',line='#182839',
+ green='#00ff94',blue='#4a8ef7',white='#dedfde',dim='#7b828c',amber='#ffa621'
+const rect=(x,y,w,h,c)=>{ctx.fillStyle=c;ctx.fillRect(x,y,w,h)}
+function box(x,y,w,h,on=false){
+ rect(x,y,w,h,on?green:line);rect(x+1,y+1,w-2,h-2,on?active:card)
+ if(on)rect(x+1,y+4,2,h-8,green)
+}
+function text(s,x,y,c=white,center=false){
+ ctx.fillStyle=c;ctx.font='bold 9px monospace';ctx.textAlign=center?'center':'left';ctx.fillText(s,x,y+8)
+}
+const slots=['V/DIV','PROBE','TIME','CPL','TRIG','X POS','Y POS']
+const volts='10mV 20mV 50mV 100mV 200mV 500mV 1V 2V 5V'.split(' ')
+const times='500ns 1us 2.5us 5us 10us 20us 50us 100us 200us 500us 1ms 2ms 5ms 10ms 20ms 50ms 100ms 200ms 500ms 1s 2s 5s 10s 20s'.split(' ')
+const pages=['OSCILLOSCOPE','SIGNAL GENERATOR','SYSTEM SETTINGS']
+const settings=['Animation','Sound/Light','Boot Start','Auto Off','About','Reset']
+const names=['OUTPUT','WAVEFORM','FREQUENCY','DUTY CYCLE','AMPLITUDE']
+const waves='Sine Square Sawtooth Half-Wave Full-Wave Step Rev-Step Noise Exp-Up Exp-Down DC-Level Multi-Tone Sinc-Pulse Lorentz'.split(' ')
+const mode=['AUTO','NORM','SGL'],edges=['RISING','FALLING']
+let page=0,menu=0,slot=0,v=[6,0,10,1,0,0,0],run=true,info=false,tr=[0,0],next=null
+let row=0,sub=0,right=false,edit=false,gen=[0,0,1000,50,10],prefs=[4,70,5,0,0]
+let modal='',yes=false,draft,field=0,place=1,msg='',timer
+const limit=(n,a,b)=>Math.min(b,Math.max(a,n))
+const status=()=>run?(tr[0]===2?'ARM':'RUN'):'HOLD'
+const values=()=>[volts[v[0]],['x1','x10'][v[1]],times[v[2]],['AC','DC'][v[3]],...v.slice(4).map(n=>n>0?'+'+n:String(n))]
+function flash(s){msg=s;clearTimeout(timer);timer=setTimeout(()=>{msg='';draw()},1000)}
+function scope(){
+ const a=values()
+ rect(0,0,320,24,bar)
+ ;['PHOS',status(),mode[tr[0]],tr[1]?'v':'^',a[3],a[0],a[2],'84%'].forEach((s,i)=>
+ text(s,[6,50,94,136,164,198,240,288][i],8,i===1?(status()==='RUN'?green:amber):i===3?blue:white))
+ for(let x=10;x<=310;x+=30)for(let y=24;y<208;y+=4)rect(x,y,1,1,line)
+ for(let y=47;y<208;y+=23)for(let x=10;x<=310;x+=4)rect(x,y,1,1,line)
+ rect(160,24,1,184,'#21384a');rect(10,116,301,1,'#21384a')
+ ctx.save();ctx.beginPath();ctx.rect(10,24,301,184);ctx.clip()
+ let prev
+ for(let x=10;x<=310;x++){
+  const y=Math.round(116-v[6]+Math.sin((x-160-v[5])*.057*1.6**(v[2]-10))*54*1.55**(6-v[0]))
+  const top=Math.min(y,prev??y),h=Math.abs(y-(prev??y))+1
+  rect(x,top-1,1,h+2,'#006539');rect(x,top,1,h,green);prev=y
+ }
+ ctx.restore()
+ for(let d=0;d<5;d++){
+  rect(310+d,116-v[4]-d,1,2*d+1,slot===4?green:blue)
+  rect(160+v[5]-d,28-d,2*d+1,1,slot===5?green:blue)
+  rect(9-d,116-v[6]-d,1,2*d+1,slot===6?green:blue)
+ }
+ rect(316,115-v[4],3,3,slot===4?green:blue);rect(2,111-v[6],slot===6?3:1,11,slot===6?green:blue)
+ rect(0,208,320,32,bar)
+ for(let i=0;i<5;i++){
+  const x=4+63*i,j=i===4?Math.max(4,slot):i,on=i===Math.min(4,slot)
+  box(x,211,60,26,on);if(on)rect(x+8,209,44,2,green)
+  const state=i===4&&slot<4
+  text(state?'STATE':slots[j],x+30,214,dim,true)
+  text(state?status():a[j],x+30,225,state&&!run?amber:on?green:white,true)
+ }
+ if(info){
+  box(164,32,148,96)
+  ;[status()+'   '+mode[tr[0]]+' '+edges[tr[1]],'BASE/DIV '+a[0]+'   '+a[1],'TIME '+a[2]+'   '+a[3],'TRIG '+a[4],'Vpp --    Freq --'].forEach((s,i)=>text(s,174,40+i*17,i?white:green))
+ }
+ if(modal==='trigger'){
+  box(8,138,304,68);text(run?'TRIGGER':'NEXT RUN',18,144,green)
+  ;[mode[draft[0]],edges[draft[1]]].forEach((s,i)=>text((field===i?'> ':'  ')+(i?'EDGE    ':'MODE    ')+s,18,162+i*18,field===i?green:white))
+  text('OK APPLY   BACK CANCEL',174,180,dim)
+ }
+}
+const prefIndex=()=>[0,1+sub,3,4][row]
+const prefText=(i,n)=>[n+'/8',n+'%',n+'/10',['OFF','OSCILLOSCOPE','SIGNAL GEN'][n],['OFF','15min','30min','1hour'][n]][i]
+const genText=(i,n)=>[n?'ACTIVE':'MUTED',waves[n],n+'Hz',n+'%',(n/10).toFixed(1)+'V'][i]
+function other(){
+ rect(0,0,320,28,bar)
+ text(page===-1?'PHOSPHOR  DSO-153':page===3?'ABOUT':pages[page],12,9,green)
+ if(page===-1){
+  pages.forEach((s,i)=>{
+   box(18,42+i*56,284,46,i===menu)
+   text('0'+(i+1),30,60+i*56,blue);text(s,68,52+i*56,i===menu?green:white)
+   text([status()+'  '+values()[0]+'  '+values()[2],genText(0,gen[0])+'  '+waves[gen[1]],'Boot  Auto Off  About'][i],68,68+i*56,dim)
+  });text('UP/DOWN SELECT     OK OPEN',160,222,white,true)
+ }else if(page===1){
+  box(8,38,126,190,!row);text('PREVIEW',18,48,dim);text(waves[gen[1]],18,62,green)
+  rect(15,82,112,80,bg)
+  for(let i=0;i<110;i++)rect(16+i,122+Math.round(25*Math.sin(i*.115)),1,3,gen[0]?green:blue)
+  text('OUTPUT',18,176,dim);text(genText(0,gen[0]),18,193,gen[0]?green:amber)
+  for(let i=1;i<=4;i++){
+   let y=38+48*(i-1),on=row===i&&edit
+   box(144,y,168,42,row===i);text(names[i],155,y+6,dim)
+   let value=genText(i,on?draft:gen[i])
+   text(on?'< '+value+' >':value,155,y+21,on?green:white)
+   if(on&&i===2)text('x'+place,255,y+21,blue)
+  }
+ }else if(page===2){
+  settings.forEach((s,i)=>{box(8,36+i*30,124,26,i===row&&!right);text(s,18,44+i*30)})
+  box(140,36,172,192,right);text(settings[row],152,48,green)
+  if(row<4){
+   for(let i=0;i<=(row===1?1:0);i++){
+    let id=row===1?1+i:prefIndex(),on=edit&&i===sub,n=on?draft:prefs[id]
+    text(['SPEED','BRIGHTNESS','VOLUME','START PAGE','IDLE TIME'][id],154,76+i*60,dim)
+    text(on?'< '+prefText(id,n)+' >':prefText(id,n),154,92+i*60,right&&i===sub?green:white)
+    if(id<3)rect(154,108+i*60,Math.round(140*n/[8,100,10][id]),4,blue)
+   }
+  }else text(row===4?'DSO-153  DEMO':'RESTORE DEFAULTS?',152,84,row===4?white:amber)
+ }else{
+  box(24,42,272,174);['PHOSPHOR','DSO-153  /  DEMO','ST7789  320x240','USB CDC-ACM'].forEach((s,i)=>text(s,160,62+i*35,i?white:green,true))
+ }
+}
+function draw(){
+ rect(0,0,320,240,bg);if(page===0)scope();else other()
+ if(modal&&modal!=='trigger'){
+  box(32,68,256,104);text(modal,160,84,amber,true)
+  if(page===1)text(waves[gen[1]]+'  '+gen[2]+'Hz  '+genText(4,gen[4]),160,106,white,true)
+  text((yes?'  ':'> ')+'CANCEL',64,141,yes?dim:green);text((yes?'> ':'  ')+'CONFIRM',185,141,yes?green:dim)
+ }
+ if(msg){box(70,183,180,18);text(msg,160,187,amber,true)}
+ document.querySelector('output').textContent=modal==='trigger'?'左右选行，上下改候选，确认应用':modal?'左右选择，确认执行，返回取消':edit?'上下修改，确认应用，返回撤销':page===0?slots[slot]+' · 左右选参数，上下调值，确认打开触发':page===1?'左右切区，上下选行，确认编辑或控制输出':page===3?'返回设置':'上下选择，确认进入，返回上一级'
+}
+function back(){menu=page;page=-1;info=false;row=sub=0;right=false}
+function toggle(){run=!run;if(run&&next){tr=next;next=null}}
+function input(k){
+ msg=''
+ let x=k==='ArrowRight'?1:k==='ArrowLeft'?-1:0
+ let d=k==='ArrowUp'?1:k==='ArrowDown'?-1:0
+ let ok=k==='Enter',esc=k==='Escape'
+ if(modal==='trigger'){
+  if(x)field=limit(field+x,0,1)
+  if(d)draft[field]=field?(d>0?0:1):(draft[0]+3+d)%3
+  if(k==='e')draft[1]^=1
+  if(ok){if(run)tr=draft;else next=draft}
+  if(k===' ')toggle()
+  if(ok||esc||k===' ')modal=''
+ }else if(modal){
+  if(x)yes=x>0
+  if(ok&&yes){
+   if(page===2){prefs=[4,70,5,0,0];flash('DEMO RESET')}
+   else if(gen[0]){gen[0]=0;back()}else gen[0]=1
+  }
+  if(esc||ok){modal='';yes=false}
+ }else if(page===0){
+  if(x||k==='m')slot=(slot+7+(x||1))%7
+  if(d||k==='a'){
+   if(!run)flash('RUN TO EDIT')
+   else if(k==='a'){v=[6,v[1],10,v[3],0,0,0];flash('AUTO SET')}
+   else{
+    let old=v[slot]
+    v[slot]=limit(old+d,slot<4?0:slot===5?-146:-86,[8,1,23,1,86,146,86][slot])
+    if(old===v[slot])flash(d>0?'MAX':'MIN')
+   }
+  }
+  if(k===' ')toggle()
+  if(k==='t'&&tr[0]===2)run=false
+  if(k==='i')info=!info
+  if(k==='e'){if(run)tr[1]^=1;else{next=next||tr.slice();next[1]^=1;flash('NEXT RUN')}}
+  if(ok){info=false;modal='trigger';field=0;draft=(next||tr).slice()}
+  if(esc){if(info)info=false;else back()}
+ }else if(page===-1){
+  menu=limit(menu+x-d,0,2)
+  if(ok)page=menu
+ }else if(page===3){
+  if(esc||ok)page=2
+ }else if(edit){
+  if(page===1){
+   if(row===2&&x)place=limit(place*10**(-x),1,10000)
+   draft=limit(draft+d*place,row===2?1:0,[0,13,99999,100,33][row])
+   if(ok)gen[row]=draft
+  }else{
+   const i=prefIndex()
+   draft=limit(draft+d*(i===1?5:1),[1,5,0,0,0][i],[8,100,10,2,3][i])
+   if(ok)prefs[i]=draft
+   if((ok||esc)&&row!==1)right=false
+  }
+  if(ok||esc)edit=false
+ }else if(page===1){
+  if(k===' ')gen[0]=0
+  if(x<0){sub=row||sub;row=0}
+  if(x>0&&!row)row=sub||1
+  if(d&&row)row=limit(row-d,1,4)
+  if(esc){if(gen[0])modal='STOP AND EXIT?';else back()}
+  if(ok){
+   if(!row){if(gen[0])gen[0]=0;else modal='ENABLE OUTPUT?'}
+   else if(gen[0])flash('STOP OUTPUT FIRST')
+   else{edit=true;place=1;draft=gen[row]}
+  }
+ }else if(right){
+  if(x<0||esc)right=false
+  if(d)sub=limit(sub-d,0,1)
+  if(ok){edit=true;draft=prefs[prefIndex()]}
+ }else{
+  if(d){row=limit(row-d,0,5);sub=0}
+  if(esc)back()
+  if(ok||x>0){
+   if(row===5)modal='RESTORE DEFAULTS?'
+   else if(row===4)page=3
+   else{right=true;edit=row!==1;draft=prefs[prefIndex()]}
+  }
+ }
+ draw()
+}
+const keys=['ArrowLeft','ArrowUp','ArrowDown','ArrowRight','Enter',' ','m','a','e','i','Escape','t']
+keys.forEach((k,i)=>{
+ const button=document.createElement('button')
+ button.textContent=['◀ 左','▲ 上','▼ 下','右 ▶','OK','RUN','MODE','AUTO','EDGE','INFO','返回','触发 T'][i]
+ button.onclick=()=>input(k);document.querySelector('nav').append(button)
+})
+document.addEventListener('keydown',e=>{
+ let k=e.key.length===1?e.key.toLowerCase():e.key
+ if(keys.includes(k)){e.preventDefault();if(!e.repeat||k==='ArrowUp'||k==='ArrowDown')input(k)}
+})
+draw()
+</script>
+</html>

@@ -124,6 +124,7 @@ def main():
     ap.add_argument('--accent2', help='theme 1 次级色')
     ap.add_argument('--label0', help='主题 0 的菜单名（ASCII，默认随预设）')
     ap.add_argument('--label1', help='主题 1 的菜单名（ASCII，默认随预设）')
+    ap.add_argument('--no-labels', action='store_true', help='不改写原厂主题名标签（新 UI 不使用）')
     a = ap.parse_args()
 
     data = bytearray(open(a.src, 'rb').read())
@@ -172,6 +173,8 @@ def main():
         labels = PRESET_LABELS[a.preset]
 
     labels_written = 0
+    if a.no_labels:
+        labels = None
     if labels:
         for name in labels:
             if not name or len(name) > LABEL_MAX or \

@@ -89,6 +89,14 @@ volatile uint8_t  img_abort;
 /* 1 = 请主循环排一次整页重绘（见 img_serve_redraw） */
 volatile uint8_t  img_need_full;
 
+/* 每次 img_arm 递增；新 UI 据此判断抓屏刚刚武装，强制重画整页 */
+volatile uint8_t  img_capture_gen;
+
+/* 抓屏武装后先挂起画面块，等新 UI 开始整页重画再放行，避免中途武装时
+ * 把当前半帧/局部刷新也计入抓屏，导致预算被吃掉、底栏缺失。 */
+volatile uint8_t  img_hold;
+static uint8_t    img_sweep_finite;
+
 /* --------------------------------------------------------------- 整页重绘 */
 /*
  * 为什么需要它
@@ -200,6 +208,9 @@ void img_serve_redraw(void)
 
 void img_arm(uint32_t bands)
 {
+    img_capture_gen++;
+    img_hold = 1u;
+    img_sweep_finite = (bands != 0xFFFFFFFFu) ? 1u : 0u;
     img_abort = 0u;
     img_err   = 0u;
     img_bands = 0u;
@@ -213,48 +224,39 @@ void img_disarm(void)
 {
     img_state  = 0u;
     img_budget = 0u;
+    img_hold   = 0u;
+    img_sweep_finite = 0u;
 }
 
-/* push_band 入口跳板调用。运行在渲染任务上下文（非中断）。 */
-void img_send_band(void)
+/* 新 UI 即将开始整页重绘：放行画面块。 */
+void img_capture_begin(void)
 {
-    uint32_t x, y, w, h, off, rows, per, i, len, n, sum;
-    uintptr_t fb;               /* 固件上就是 32 位；宿主机 64 位也不截断 */
+    img_hold = 0u;
+}
+
+/* 单次扫屏的整页已经送完：立即解除武装，避免设备停在抓屏态。 */
+void img_capture_page_done(void)
+{
+    if (img_sweep_finite != 0u && img_state != 0u)
+    {
+        img_disarm();
+    }
+}
+
+/* 通用矩形画面流：把 pixels 指向的 w*h 个 RGB565 像素分块组帧发送。
+ * 调用前已完成武装状态 / 预算 / 忙标志 / 中断上下文检查。 */
+static void img_send_rect_common(uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                                 uintptr_t fb)
+{
+    uint32_t off, rows, per, i, len, n, sum;
     const uint8_t *src;
     uint8_t frame[16];
 
-    if (img_state == 0u)
-    {
-        return;                     /* 未武装：不碰任何东西 */
-    }
-    if (img_budget == 0u || img_abort != 0u)
-    {
-        img_disarm();
-        return;
-    }
-    if (img_busy != 0u)
-    {
-        return;
-    }
-    /* 中断上下文里不能阻塞发包：USB 完成中断再也进不来，会一直等到超时。
-     * 13 处 push_band 调用都在渲染任务里（线程模式），这条只是兜底。 */
-#ifndef IMG_HOST_TEST
-    {
-        uint32_t ipsr;
-        __asm__ volatile("mrs %0, ipsr" : "=r"(ipsr));
-        if (ipsr != 0u)
-        {
-            return;
-        }
-    }
-#endif
-    fb = WIN_FB;
-    x  = WIN_X;
-    y  = WIN_Y;
-    w  = WIN_W;
-    h  = WIN_H;
-    /* 指针必须落在片内 SRAM 的可用区；缓冲随后被分配器回收，不能留用 */
+#ifdef IMG_HOST_TEST
+    if (w == 0u || h == 0u)
+#else
     if (fb < RAM_LO || fb >= RAM_HI || w == 0u || h == 0u)
+#endif
     {
         img_err = 2u;
         return;
@@ -277,7 +279,6 @@ void img_send_band(void)
         img_err = 2u;
         return;
     }
-    /* 缓冲长度 w*h*2 必须整段落在可用 RAM 内 */
     if (fb + w * h * 2u > RAM_HI)
     {
         img_err = 2u;
@@ -295,10 +296,16 @@ void img_send_band(void)
      * "这边逐包发着画面块、中断里又起一帧 0x01"的交错。反过来先查后占位，
      * 中间那条窗口正好能塞进一次 OUT 中断。 */
     img_busy = 1u;
-    if (!usb_tx_free())
     {
-        img_busy = 0u;
-        return;                     /* 别的帧在途（0x01/0x02/0x08），丢这一块 */
+        uint32_t guard = 60000u;
+        while (!usb_tx_free())
+        {
+            if (img_abort != 0u || --guard == 0u)
+            {
+                img_busy = 0u;
+                return;             /* 别的帧长时间在途，放弃这一块 */
+            }
+        }
     }
 
     img_last = (x & 0xFFu) | ((y & 0xFFu) << 8) |
@@ -403,4 +410,81 @@ fail:
     img_busy = 0u;
     img_err   = (img_abort != 0u) ? 3u : 1u;
     img_disarm();
+}
+
+/* 主循环上下文检查（中断里不能阻塞发包）。 */
+static int img_stream_ready(uint8_t check_hold)
+{
+    if (img_state == 0u)
+    {
+        return 0;
+    }
+    if (check_hold != 0u && img_hold != 0u)
+    {
+        return 0;
+    }
+    if (img_budget == 0u || img_abort != 0u)
+    {
+        img_disarm();
+        return 0;
+    }
+    if (img_busy != 0u)
+    {
+        return 0;
+    }
+    return 1;
+}
+
+/* push_band 入口跳板调用（保留给原厂绘制链路兼容；新 UI 不再经过这里）。 */
+void img_send_band(void)
+{
+    if (!img_stream_ready(0u))
+    {
+        return;
+    }
+    img_send_rect_common(WIN_X, WIN_Y, WIN_W, WIN_H, WIN_FB);
+}
+
+/* 新 UI 直接绘制时从行/块缓冲抓取当前画面：pixels 为 w*h 个 RGB565 像素。 */
+void img_send_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                   const void *pixels)
+{
+    if (!img_stream_ready(1u))
+    {
+        return;
+    }
+    img_send_rect_common(x, y, w, h, (uintptr_t)pixels);
+}
+
+/* 新 UI 的直接填充（状态呼吸点等）同样进入画面流。 */
+void img_send_solid_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                         uint16_t color)
+{
+    uint16_t line[64];
+    uint32_t col, row, i;
+
+    if (!img_stream_ready(1u))
+    {
+        return;
+    }
+    for (col = 0u; col < w; col += 64u)
+    {
+        uint32_t cw = w - col;
+        if (cw > 64u)
+        {
+            cw = 64u;
+        }
+        for (i = 0u; i < cw; i++)
+        {
+            line[i] = color;
+        }
+        for (row = 0u; row < h; row++)
+        {
+            if (!img_stream_ready(1u))
+            {
+                return;
+            }
+            img_send_rect_common(x + col, y + row, cw, 1u, (uintptr_t)line);
+        }
+    }
 }

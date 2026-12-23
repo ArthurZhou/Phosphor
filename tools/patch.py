@@ -31,11 +31,42 @@ STUB_ADDR = APP_END
 HOOK_SITE = 0x0801A7BC
 ORIG_CALL = 0x08008EE0
 
+# 主循环第 2 个任务（原厂菜单/UI 任务 0x0800B544）：替换为新 UI 任务
+UI_TASK_SITE = 0x0801A7B4
+UI_TASK_ORIG = 0x0800B544
+
+# 主循环第 1 个任务（原厂按键任务 0x08009500）：替换为我们的输入/状态机任务
+UI_INPUT_SITE = 0x0801A7B0
+UI_INPUT_ORIG = 0x08009500
+
+# SysTick 异常向量（异常 15，向量表第 16 项）
+SYSTICK_VECTOR_ADDR = BASE + 4 * 15
+
 # push_band（0x08008E64）序言的前两条 16 位指令：push {r7, lr} + sub sp, #8，
 # 共 4 字节，替换为 b.w img_hook。跳板补执行这两条后调用 img_send_band，
 # 再回到 0x08008E68 继续原函数体。--no-img 可生成不含该钩子的对照版。
 IMG_SITE = 0x08008E64
 IMG_ORIG = (0xB580, 0xB082)
+
+# push_band 内像素循环入口 0x08008E98：movs r0, #0 / str r0, [sp, #4]（4B），
+# 替换为 b.w fast_lcd_hook（整块单次 CS/DC + 16-bit SPI2 突发推送），
+# 结束后直跳 0x08008EDA 尾声。--no-fast-lcd 可生成对照版。
+FAST_LCD_SITE = 0x08008E98
+FAST_LCD_ORIG = (0x2000, 0x9001)
+
+# clear_screen 内清屏循环入口 0x0801140C：str r4, [sp, #8] / b #-2（4B），
+# 替换为 b.w fast_clear_hook（16-bit SPI2 突发清屏），直跳 0x0801142C 尾声。
+FAST_CLEAR_SITE = 0x0801140C
+FAST_CLEAR_ORIG = (0x9402, 0xE7FF)
+
+# draw_block 入口 0x0801741C：push {r4, lr} / sub sp, #24（4B），
+# 替换为 b.w draw_block_hook（主界面完全重写，其余页无缝走原厂）。
+DRAW_BLOCK_SITE = 0x0801741C
+DRAW_BLOCK_ORIG = (0xB510, 0xB086)
+
+# ST7789 FRCTRL2 (0xC6) 面板刷新率参数：0x08011656 处 movs r0, #0x0F (60Hz)。
+# 常用值：0x0F=60Hz（默认）/ 0x09=75Hz / 0x05=90Hz / 0x01=111Hz / 0x00=119Hz。
+FRCTRL2_SITE = 0x08011656
 
 # 关于页 FNIRSI logo 位图绘制（bl 0x0800EA48，2bpp 位图 120x20）的位置，
 # 替换为 bl hook_about（画 Phosphor logo 后直接返回，原位图不再绘制）。
@@ -127,7 +158,7 @@ def decode_bl(data, addr):
 
 def rebuild(src, dst, stub, syms=None, vector=True, ram=True, irqn=67,
             hook_site=HOOK_SITE, fault=True, about_site=ABOUT_SITE,
-            img=True):
+            img=True, fast_lcd=True, lcd_frctrl2=None, new_ui=True):
     global VECTOR_ADDR, HOOK_SITE, ORIG_CALL
     VECTOR_ADDR = BASE + 4 * (16 + irqn)
     HOOK_SITE = hook_site
@@ -147,6 +178,45 @@ def rebuild(src, dst, stub, syms=None, vector=True, ram=True, irqn=67,
 
     # 1) 主循环钩子
     data[off(hook_site):off(hook_site) + 4] = bl(hook_site, hook_addr)
+
+    # 1a0) 原厂按键任务替换为新 UI 输入任务
+    ui_input_addr = (syms or {}).get('ui_input_task')
+    if ui_input_addr:
+        orig_key = decode_bl(data, UI_INPUT_SITE)
+        if orig_key != UI_INPUT_ORIG:
+            print('[!] 按键任务点 0x%08X 原目标为 %s，预期 0x%08X，跳过'
+                  % (UI_INPUT_SITE,
+                     '0x%08X' % orig_key if orig_key else '非 BL', UI_INPUT_ORIG))
+        else:
+            data[off(UI_INPUT_SITE):off(UI_INPUT_SITE) + 4] = bl(UI_INPUT_SITE, ui_input_addr)
+            print('[i] 输入任务 0x%08X -> 0x%08X（替换原厂按键任务）'
+                  % (UI_INPUT_SITE, ui_input_addr))
+    else:
+        print('[i] 补丁无 ui_input_task 符号，跳过输入任务替换')
+
+    # 1a) 原厂菜单/UI 任务替换为新 UI 调度入口
+    ui_task_addr = (syms or {}).get('ui_menu_task')
+    if ui_task_addr:
+        orig_ui = decode_bl(data, UI_TASK_SITE)
+        if orig_ui != UI_TASK_ORIG:
+            print('[!] UI 任务点 0x%08X 原目标为 %s，预期 0x%08X，跳过'
+                  % (UI_TASK_SITE,
+                     '0x%08X' % orig_ui if orig_ui else '非 BL', UI_TASK_ORIG))
+        else:
+            data[off(UI_TASK_SITE):off(UI_TASK_SITE) + 4] = bl(UI_TASK_SITE, ui_task_addr)
+            print('[i] UI 调度 0x%08X -> 0x%08X（替换原厂菜单任务）'
+                  % (UI_TASK_SITE, ui_task_addr))
+    else:
+        print('[i] 补丁无 ui_menu_task 符号，跳过 UI 调度替换')
+
+    # 1a2) SysTick 向量 -> 新 UI 帧泵
+    systick_addr = (syms or {}).get('ui_systick_isr')
+    if systick_addr:
+        struct.pack_into('<I', data, off(SYSTICK_VECTOR_ADDR), systick_addr | 1)
+        print('[i] SysTick 向量 0x%08X -> 0x%08X（新 UI 帧泵）'
+              % (SYSTICK_VECTOR_ADDR, systick_addr | 1))
+    else:
+        print('[i] 补丁无 ui_systick_isr 符号，跳过 SysTick 向量')
 
     # 1b) 关于页 logo 钩子：替换版本行的 bl draw_text
     if about_site and about_addr:
@@ -180,6 +250,66 @@ def rebuild(src, dst, stub, syms=None, vector=True, ram=True, irqn=67,
                   % (IMG_SITE, img_addr))
     elif img:
         print('[i] 补丁无 img_hook 符号，跳过画面流钩子')
+
+    # 1b3) push_band 像素循环快速突发替换（0x08008E98 -> b.w fast_lcd_hook）
+    fast_lcd_addr = (syms or {}).get('fast_lcd_hook')
+    if fast_lcd and fast_lcd_addr:
+        got = struct.unpack_from('<HH', data, off(FAST_LCD_SITE))
+        if got != FAST_LCD_ORIG:
+            print('[!] push_band 像素循环 0x%08X 原指令为 %s，预期 %s，跳过快推钩子'
+                  % (FAST_LCD_SITE,
+                     '(%s, %s)' % tuple(hex(x) for x in got),
+                     '(%s, %s)' % tuple(hex(x) for x in FAST_LCD_ORIG)))
+        else:
+            data[off(FAST_LCD_SITE):off(FAST_LCD_SITE) + 4] = bw(FAST_LCD_SITE, fast_lcd_addr)
+            print('[i] fast_lcd 0x%08X -> 0x%08X（b.w fast_lcd_hook）'
+                  % (FAST_LCD_SITE, fast_lcd_addr))
+    elif fast_lcd:
+        print('[i] 补丁无 fast_lcd_hook 符号，跳过快推钩子')
+
+    # 1b3b) clear_screen 快速 16-bit 突发清屏（0x0801140C -> b.w fast_clear_hook）
+    fast_clear_addr = (syms or {}).get('fast_clear_hook')
+    if fast_lcd and fast_clear_addr:
+        got = struct.unpack_from('<HH', data, off(FAST_CLEAR_SITE))
+        if got != FAST_CLEAR_ORIG:
+            print('[!] clear_screen 0x%08X 原指令为 %s，预期 %s，跳过快清钩子'
+                  % (FAST_CLEAR_SITE,
+                     '(%s, %s)' % tuple(hex(x) for x in got),
+                     '(%s, %s)' % tuple(hex(x) for x in FAST_CLEAR_ORIG)))
+        else:
+            data[off(FAST_CLEAR_SITE):off(FAST_CLEAR_SITE) + 4] = bw(FAST_CLEAR_SITE, fast_clear_addr)
+            print('[i] fast_clear 0x%08X -> 0x%08X（b.w fast_clear_hook）'
+                  % (FAST_CLEAR_SITE, fast_clear_addr))
+
+    # 1b3c) 全新 Phosphor 主界面拦截（0x0801741C -> b.w draw_block_hook）
+    draw_block_addr = (syms or {}).get('draw_block_hook')
+    if new_ui and draw_block_addr:
+        got = struct.unpack_from('<HH', data, off(DRAW_BLOCK_SITE))
+        if got != DRAW_BLOCK_ORIG:
+            print('[!] draw_block 0x%08X 原指令为 %s，预期 %s，跳过新界面钩子'
+                  % (DRAW_BLOCK_SITE,
+                     '(%s, %s)' % tuple(hex(x) for x in got),
+                     '(%s, %s)' % tuple(hex(x) for x in DRAW_BLOCK_ORIG)))
+        else:
+            data[off(DRAW_BLOCK_SITE):off(DRAW_BLOCK_SITE) + 4] = bw(DRAW_BLOCK_SITE, draw_block_addr)
+            print('[i] new_ui draw_block 0x%08X -> 0x%08X（b.w draw_block_hook）'
+                  % (DRAW_BLOCK_SITE, draw_block_addr))
+
+    # 1b4) ST7789 FRCTRL2 (0xC6) 面板刷新率改写（可选，默认保持 0x0F = 60Hz）
+    if lcd_frctrl2 is not None:
+        if not (0 <= lcd_frctrl2 <= 0x1F):
+            raise ValueError('FRCTRL2 需在 0x00..0x1F 范围内，当前 0x%02X' % lcd_frctrl2)
+        hw = struct.unpack_from('<H', data, off(FRCTRL2_SITE))[0]
+        if (hw & 0xFF00) != 0x2000:
+            print('[!] 0x%08X 处指令为 0x%04X，预期 movs r0, #imm8 (0x20xx)，跳过 FRCTRL2'
+                  % (FRCTRL2_SITE, hw))
+        else:
+            old_val = hw & 0xFF
+            if old_val != lcd_frctrl2:
+                struct.pack_into('<H', data, off(FRCTRL2_SITE), 0x2000 | lcd_frctrl2)
+                print('[i] ST7789 FRCTRL2 (0xC6): 0x%02X -> 0x%02X' % (old_val, lcd_frctrl2))
+            else:
+                print('[i] ST7789 FRCTRL2 (0xC6) 已为 0x%02X' % lcd_frctrl2)
 
     # 1c) 底部卡片未选中色：0xBDF7(浅灰#BDBEBD) -> 0x3A09(暗灰#39424A)。
     # 选中卡片用调色板次级色（原厂亮黄，现为主题亮灰），未选中是写死的
@@ -328,15 +458,23 @@ def main():
     ap.add_argument('--no-about', action='store_true', help='不安装关于页 logo 钩子')
     ap.add_argument('--no-img', action='store_true',
                     help='不安装 push_band 画面流钩子（对照版）')
+    ap.add_argument('--no-fast-lcd', action='store_true',
+                    help='不安装 fast_lcd_hook 突发推屏钩子（回退原厂逐像素循环）')
+    ap.add_argument('--no-new-ui', action='store_true',
+                    help='不安装全新 Phosphor 主界面钩子（回退原厂布局）')
+    ap.add_argument('--lcd-frctrl2', default=None,
+                    help='ST7789 FRCTRL2 (0xC6) 刷新率寄存器值 0x00..0x1F（如 0x05≈90Hz, 0x09≈75Hz, 0x0F=60Hz）')
     a = ap.parse_args()
     stub = open(a.stub, 'rb').read() if a.stub else b''
     if len(stub) % 2:
         stub += b'\x00'
     syms = read_syms(a.sym) if a.sym else None
+    frctrl2 = int(a.lcd_frctrl2, 0) if a.lcd_frctrl2 is not None else None
     rebuild(a.src, a.out, stub, syms, vector=not a.no_vector, ram=not a.no_ram,
             irqn=a.irqn, hook_site=int(a.hook_site, 0), fault=not a.no_fault,
             about_site=None if a.no_about else int(a.about_site, 0),
-            img=not a.no_img)
+            img=not a.no_img, fast_lcd=not a.no_fast_lcd, lcd_frctrl2=frctrl2,
+            new_ui=not a.no_new_ui)
 
 
 if __name__ == '__main__':

@@ -56,9 +56,8 @@
 #define SRC_RAW          0u
 #define SRC_SCREEN       1u
 #define SRC_IMAGE        2u
-#define IMG_SWEEP_BANDS  64u            /* 一次扫屏的块预算：页面重绘为 8 条波形
-                                         * 带 + 顶栏 + 底栏 + 若干面板，留余量给
-                                         * 期间 UI 自身的重绘 */
+#define IMG_SWEEP_BANDS  1024u          /* 一次扫屏的块预算：新 UI 按 80x1 行块直写，
+                                         * 整屏 960 块（240 行 × 4 块），留少量余量 */
 #define IMG_STREAM_BANDS 0xFFFFFFFFu    /* 直到主机发 0x00 */
 
 /* img.c */
@@ -351,6 +350,13 @@ static void phosphor_cold_start(void)
     stack_paint();
 }
 
+/* 供新 UI 首次绘制前提前完成 .data/.bss 初始化（主循环顺序里 UI 任务在
+ * 本补丁的 usb_poll() 之前执行，不能等第一次 usb_poll）。 */
+void phosphor_boot_init(void)
+{
+    phosphor_cold_start();
+}
+
 /*
  * 判断 USB 控制器是否仍处于本补丁初始化后的状态。
  *
@@ -387,14 +393,10 @@ static int usb_core_alive(void)
 #define KEY_NONE       0xFFu
 
 static volatile uint8_t  g_key_req;      /* 待注入的键码，0 = 无 */
-static volatile uint32_t g_key_sent;     /* 已注入键码计数 */
-static volatile uint32_t g_key_last;     /* 最近注入的键码 */
 
 static void key_push(uint8_t code)
 {
     ((void (*)(uint32_t, uint32_t))(KEY_PUSH | 1u))((uint32_t)KEY_QUEUE, code);
-    g_key_last = code;
-    g_key_sent++;
 }
 
 /* ------------------------------------------------ 直接设定时基 / 垂直档位 */
@@ -718,7 +720,6 @@ static uint8_t        tx_active;
 static uint8_t        tx_sum;
 static uint16_t       tx_seq;
 static uint8_t        stream_on;
-static uint32_t       stream_tick;
 static uint8_t        g_src;            /* 数据源：SRC_RAW / SCREEN / IMAGE */
 static uint8_t        src_pending;      /* 0x10 已收到，等待数据源参数 */
 static uint8_t        diag_buf[20];     /* 诊断上报（命令 0x04） */
@@ -727,6 +728,10 @@ static uint8_t        cmd_pending;      /* 0x06 已收到，等待键码参数 *
 static uint8_t        ram_pending;
 static uint8_t        ram_buf[5];
 static uint8_t        ram_idx;
+/* 正在发送波形帧时到达的 0x08 回读：暂存地址/长度，当前帧结束后立即补发，
+ * 避免主机直设档位后的设置回读被 tx_active 丢弃。 */
+static uint32_t       pending_ram_addr;
+static uint16_t       pending_ram_len;
 /* 0x0D 参数缓冲：角色 1 字节 + 目标 1 字节 */
 static uint8_t        set_pending;
 static uint8_t        set_buf[2];
@@ -943,6 +948,13 @@ static usb_sts_type phosphor_cdc_in(void *udev, uint8_t ept_num)
     if ((ept_num & 0x7Fu) == (USBD_CDC_BULK_IN_EPT & 0x7Fu))
     {
         tx_pump();
+        if (!tx_active && pending_ram_len != 0u)
+        {
+            uint32_t addr = pending_ram_addr;
+            uint16_t len  = pending_ram_len;
+            pending_ram_len = 0u;
+            tx_start(len, (const uint8_t *)(uintptr_t)addr, 0u);
+        }
         if (stream_on && !tx_active && img_busy == 0u)
         {
             emit_one();
@@ -996,9 +1008,9 @@ static void usb_bringup(void)
     nvic_irq_enable(OTG_IRQ, 2, 0);
 
     tx_active   = 0u;                   /* 热复位后 RAM 中可能残留半帧状态 */
+    pending_ram_len = 0u;
     tx_sent     = 0u;
     stream_on   = 0u;
-    stream_tick = 0u;
     g_src       = SRC_RAW;              /* 热复位后别让上次的数据源活过来 */
     src_pending = 0u;
     img_busy    = 0u;
@@ -1149,8 +1161,16 @@ static void cmd_exec(const uint8_t *cmd, uint16_t n)
                           len <= 0x40023900u - addr);
                 if (ok && len <= 512u)
                 {
-                    tx_start((uint16_t)len, (const uint8_t *)(uintptr_t)addr,
-                             0u);
+                    if (tx_active)
+                    {
+                        pending_ram_addr = addr;
+                        pending_ram_len  = (uint16_t)len;
+                    }
+                    else
+                    {
+                        tx_start((uint16_t)len, (const uint8_t *)(uintptr_t)addr,
+                                 0u);
+                    }
                 }
             }
             continue;
@@ -1173,9 +1193,16 @@ static void cmd_exec(const uint8_t *cmd, uint16_t n)
                          (role == ROLE_PROBE    && target <= PR_MAX);
                 if (ok)
                 {
+                    /* 立即预写字段，保证紧随其后的 0x08 回读看到新值；
+                     * 真正的前端衰减切换与 UI 事件仍在主循环 phosphor_param_poll
+                     * 中执行，因此 force=1 防止“字段已等于目标”而跳过 VGAIN_SET。 */
+                    uint8_t off = (role == ROLE_TIMEBASE) ? TB_FIELD_OFF :
+                                  (role == ROLE_VOLTAGE)  ? VB_FIELD_OFF :
+                                                            PR_FIELD_OFF;
+                    ((volatile uint8_t *)(uintptr_t)STRUCT_BASE)[off] = target;
                     g_set_target = target;
                     g_set_role   = role;
-                    g_set_force  = 0u;
+                    g_set_force  = 1u;
                 }
             }
             continue;
@@ -1265,8 +1292,7 @@ static void cmd_exec(const uint8_t *cmd, uint16_t n)
                 else
                 {
                     stream_on = 1u;
-                    stream_tick = 0u;
-                    if (!tx_active)
+                                    if (!tx_active)
                     {
                         emit_one();
                     }
